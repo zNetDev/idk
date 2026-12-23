@@ -1,5 +1,8 @@
 include_guard(GLOBAL)
 
+# Las flags de compilación deben coincidir con VncDrv.vcxproj.
+# Si tocas una ruta, toca la otra.
+
 if(NOT MSVC)
     message(STATUS "VncDrv skipped: the driver requires MSVC + WDK")
     return()
