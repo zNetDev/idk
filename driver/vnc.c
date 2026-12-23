@@ -32,12 +32,18 @@ typedef struct _VNC_LDR_DATA_TABLE_ENTRY {
     UNICODE_STRING BaseDllName;
 } VNC_LDR_DATA_TABLE_ENTRY, *PVNC_LDR_DATA_TABLE_ENTRY;
 
+/*
+ * Undocumented, exportado por ntoskrnl en todas las builds x64 soportadas.
+ * Verificar antes de compilar:
+ *   dumpbin /exports C:\Windows\System32\ntoskrnl.exe | findstr /i sessionid
+ * Si no aparece, sustituir por PsGetProcessSessionIdEx (misma firma).
+ */
+NTKERNELAPI PVOID PsGetProcessPeb(PEPROCESS Process);
+NTKERNELAPI ULONG PsGetProcessSessionId(PEPROCESS Process);
 NTKERNELAPI NTSTATUS MmCopyVirtualMemory(PEPROCESS SourceProcess, PVOID SourceAddress,
                                          PEPROCESS TargetProcess, PVOID TargetAddress,
                                          SIZE_T BufferSize, KPROCESSOR_MODE PreviousMode,
                                          PSIZE_T ReturnSize);
-NTKERNELAPI PPEB PsGetProcessPeb(PEPROCESS Process);
-NTKERNELAPI ULONG PsGetProcessSessionId(PEPROCESS Process);
 
 #ifndef VNC_ALLOW_CROSS_SESSION
 #define VNC_ALLOW_CROSS_SESSION 0
@@ -45,18 +51,27 @@ NTKERNELAPI ULONG PsGetProcessSessionId(PEPROCESS Process);
 
 static const GUID VncDeviceClass = {
     0x4a5b6c7d, 0x1e2f, 0x4a3b, {0x9c, 0x1d, 0x2e, 0x3f, 0x4a, 0x5b, 0x6c, 0x7d}};
+
+/* SY/BA acceso total; IU solo lo que exige DeviceIoControl (GENERIC_READ|GENERIC_WRITE). */
 static const UNICODE_STRING VncSddl = RTL_CONSTANT_STRING(
-    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)");
+    L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019f;;;IU)");
 
 static NTSTATUS VncLookup(ULONG pid, PEPROCESS* out) {
     NTSTATUS status = PsLookupProcessByProcessId((HANDLE)(ULONG_PTR)pid, out);
     if (!NT_SUCCESS(status)) return status;
 
 #if !VNC_ALLOW_CROSS_SESSION
-    if (PsGetProcessSessionId(*out) != PsGetProcessSessionId(PsGetCurrentProcess())) {
-        ObDereferenceObject(*out);
-        *out = NULL;
-        return STATUS_ACCESS_DENIED;
+    {
+        const ULONG target = PsGetProcessSessionId(*out);
+        const ULONG current = PsGetProcessSessionId(PsGetCurrentProcess());
+        if (target != current) {
+#if DBG
+            DbgPrint("VncDrv: pid %lu en sesion %lu, actual %lu\n", pid, target, current);
+#endif
+            ObDereferenceObject(*out);
+            *out = NULL;
+            return STATUS_ACCESS_DENIED;
+        }
     }
 #endif
     return STATUS_SUCCESS;
@@ -75,6 +90,14 @@ static NTSTATUS VncComplete(PIRP irp, NTSTATUS status, ULONG_PTR information) {
     irp->IoStatus.Information = information;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
     return status;
+}
+
+/* Rechaza direcciones que no son de usuario y rangos que desbordan. */
+static BOOLEAN VncValidateRange(ULONG64 address, ULONG size) {
+    if (address == 0 || size == 0) return FALSE;
+    if (address >= (ULONG64)(ULONG_PTR)MmHighestUserAddress) return FALSE;
+    if (address + size < address) return FALSE;
+    return TRUE;
 }
 
 static NTSTATUS VncCopyVm(ULONG pid, ULONG64 address, PVOID local, SIZE_T size, BOOLEAN write,
@@ -140,6 +163,7 @@ static NTSTATUS VncModuleBase(ULONG pid, PCWSTR name, ULONG chars, PULONG64 out)
         status = GetExceptionCode();
     }
 
+    /* Fuera del __try: unstack nunca dentro del bloque protegido. */
     if (attached) KeUnstackDetachProcess(&apc);
     ObDereferenceObject(process);
     return status;
@@ -170,8 +194,8 @@ static NTSTATUS VncIoctl(PDEVICE_OBJECT device, PIRP irp) {
     switch (code) {
     case IOCTL_VNC_READ: {
         if (request.size == 0 || request.size > VNC_MAX_XFER ||
-            output_length < request.size) {
-            status = STATUS_BUFFER_TOO_SMALL;
+            output_length < request.size || !VncValidateRange(request.addr, request.size)) {
+            status = STATUS_INVALID_PARAMETER;
             break;
         }
 
@@ -183,8 +207,8 @@ static NTSTATUS VncIoctl(PDEVICE_OBJECT device, PIRP irp) {
     }
     case IOCTL_VNC_WRITE: {
         if (request.size == 0 || request.size > VNC_MAX_XFER ||
-            payload < request.size) {
-            status = STATUS_BUFFER_TOO_SMALL;
+            payload < request.size || !VncValidateRange(request.addr, request.size)) {
+            status = STATUS_INVALID_PARAMETER;
             break;
         }
         SIZE_T copied = 0;
@@ -229,6 +253,9 @@ static VOID VncUnload(PDRIVER_OBJECT driver) {
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path) {
     UNREFERENCED_PARAMETER(registry_path);
 
+    /* Obligatorio con POOL_NX_OPTIN=1: sin esto el opt-in queda sin efecto. */
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
+
     UNICODE_STRING device_name;
     UNICODE_STRING symlink;
     RtlInitUnicodeString(&device_name, VNC_DEVICE);
@@ -249,7 +276,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING registry_path) {
         return status;
     }
 
-    for (int index = 0; index <= IRP_MJ_MAXIMUM_FUNCTION; index++)
+    for (ULONG index = 0; index <= (ULONG)IRP_MJ_MAXIMUM_FUNCTION; index++)
         driver->MajorFunction[index] = VncPass;
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = VncIoctl;
     driver->DriverUnload = VncUnload;
